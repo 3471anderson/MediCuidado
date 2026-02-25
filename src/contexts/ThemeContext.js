@@ -2,7 +2,7 @@ import React from 'react';
 import { Appearance } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-const THEME_PREFERENCE_KEY = 'themePreference'; // 'light' | 'dark' | 'system'
+const THEME_PREFERENCE_KEY = 'themePreference'; // 'claro' | 'escuro' | 'sistema'
 
 const ThemeContext = React.createContext({
   themePreference: 'system',

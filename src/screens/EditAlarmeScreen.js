@@ -6,12 +6,13 @@ import {
   TouchableOpacity,
   TextInput,
   ScrollView,
-  SafeAreaView,
   Alert,
   Modal,
+  ActivityIndicator,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useThemePreference } from '../contexts/ThemeContext';
-import { StorageService } from '../services/StorageService';
+import databaseService from '../database/DatabaseService';
 
 const EditAlarmeScreen = ({ navigation, route }) => {
   const { isDark } = useThemePreference();
@@ -63,28 +64,76 @@ const EditAlarmeScreen = ({ navigation, route }) => {
   const carregarDados = async () => {
     try {
       setLoading(true);
-      
+
+      console.log('📥 Carregando alarme ID:', alarmeId);
+
       // Load medications
-      const medicamentosData = await StorageService.getMedicamentos();
-      setMedicamentos(medicamentosData || []);
-      
+      const medicamentosData = await databaseService.getAllMedicamentos();
+
+      // Formata para exibição
+      const medicamentosFormatados = medicamentosData.map(med => ({
+        id: med.id,
+        nome: `${med.nome} ${med.dosagem}`,
+        nomeOriginal: med.nome,
+        dosagem: med.dosagem
+      }));
+
+      console.log('📋 Medicamentos carregados:', medicamentosFormatados.map(m => ({ id: m.id, tipo: typeof m.id, nome: m.nome })));
+
+      setMedicamentos(medicamentosFormatados || []);
+
       // Load alarm data
-      const alarmesData = await StorageService.getAlarmes();
-      const alarme = alarmesData.find(a => a.id === alarmeId);
-      
+      const alarme = await databaseService.getAlarmeById(alarmeId);
+
+      console.log('📋 Alarme carregado:', alarme);
+
       if (alarme) {
+        console.log('🔍 medicamento_id do alarme:', alarme.medicamento_id, 'tipo:', typeof alarme.medicamento_id);
+
+        // Converte array de dias para objeto
+        const diasMap = {
+          'Seg': 'segunda',
+          'Ter': 'terca',
+          'Qua': 'quarta',
+          'Qui': 'quinta',
+          'Sex': 'sexta',
+          'Sáb': 'sabado',
+          'Dom': 'domingo'
+        };
+
+        let diasObj = {
+          segunda: false,
+          terca: false,
+          quarta: false,
+          quinta: false,
+          sexta: false,
+          sabado: false,
+          domingo: false,
+        };
+
+        // Se dias_semana é array, converte para objeto
+        if (Array.isArray(alarme.dias_semana)) {
+          alarme.dias_semana.forEach(dia => {
+            const diaKey = diasMap[dia];
+            if (diaKey) {
+              diasObj[diaKey] = true;
+            }
+          });
+        } else if (typeof alarme.dias_semana === 'object' && alarme.dias_semana !== null) {
+          // Se já é objeto, usa direto
+          diasObj = alarme.dias_semana;
+        }
+
         setFormData({
-          medicamentoId: alarme.medicamentoId || '',
+          medicamentoId: alarme.medicamento_id || '',
           horario: alarme.horario || '',
-          dias: alarme.dias || {
-            segunda: false,
-            terca: false,
-            quarta: false,
-            quinta: false,
-            sexta: false,
-            sabado: false,
-            domingo: false,
-          },
+          dias: diasObj,
+        });
+
+        console.log('✅ FormData setado:', {
+          medicamentoId: alarme.medicamento_id,
+          horario: alarme.horario,
+          dias: diasObj
         });
       } else {
         Alert.alert('Erro', 'Alarme não encontrado');
@@ -92,7 +141,7 @@ const EditAlarmeScreen = ({ navigation, route }) => {
       }
     } catch (error) {
       console.error('Erro ao carregar dados:', error);
-      Alert.alert('Erro', 'Erro ao carregar dados do alarme');
+      Alert.alert('Erro', 'Erro ao carregar dados do alarme: ' + error.message);
       navigation.goBack();
     } finally {
       setLoading(false);
@@ -117,7 +166,16 @@ const EditAlarmeScreen = ({ navigation, route }) => {
   };
 
   const getSelectedMedicamentoName = () => {
+    if (!formData.medicamentoId) {
+      return 'Selecione um medicamento';
+    }
+
     const medicamento = medicamentos.find(m => m.id === formData.medicamentoId);
+
+    console.log('🔍 Procurando medicamento ID:', formData.medicamentoId);
+    console.log('📋 Medicamentos disponíveis:', medicamentos.map(m => ({ id: m.id, nome: m.nome })));
+    console.log('✅ Medicamento encontrado:', medicamento);
+
     return medicamento ? medicamento.nome : 'Selecione um medicamento';
   };
 
@@ -143,6 +201,13 @@ const EditAlarmeScreen = ({ navigation, route }) => {
       return;
     }
 
+    // Valida formato do horário (HH:MM)
+    const horarioRegex = /^([0-1][0-9]|2[0-3]):([0-5][0-9])$/;
+    if (!horarioRegex.test(formData.horario)) {
+      Alert.alert('Erro', 'Horário inválido. Use o formato HH:MM (ex: 08:00)');
+      return;
+    }
+
     // Check if at least one day is selected
     const diasSelecionados = Object.values(formData.dias).some(dia => dia);
     if (!diasSelecionados) {
@@ -151,22 +216,38 @@ const EditAlarmeScreen = ({ navigation, route }) => {
     }
 
     try {
-      // Update the alarm using the new method
-      const updates = {
-        medicamentoId: formData.medicamentoId,
-        horario: formData.horario,
-        dias: formData.dias,
-        dataAtualizacao: new Date().toISOString()
+      // Converte objeto de dias para array
+      const diasMap = {
+        'segunda': 'Seg',
+        'terca': 'Ter',
+        'quarta': 'Qua',
+        'quinta': 'Qui',
+        'sexta': 'Sex',
+        'sabado': 'Sáb',
+        'domingo': 'Dom'
       };
 
-      await StorageService.updateAlarme(alarmeId, updates);
-      
+      const diasArray = Object.keys(formData.dias)
+        .filter(dia => formData.dias[dia])
+        .map(dia => diasMap[dia]);
+
+      const alarmeAtualizado = {
+        medicamento_id: formData.medicamentoId,
+        horario: formData.horario,
+        dias_semana: diasArray, // Agora é array: ["Seg", "Ter", ...]
+        observacoes: ''
+      };
+
+      console.log('💾 Atualizando alarme:', alarmeId, alarmeAtualizado);
+
+      await databaseService.updateAlarme(alarmeId, alarmeAtualizado);
+
       Alert.alert('Sucesso', 'Alarme atualizado com sucesso!', [
         { text: 'OK', onPress: () => navigation.goBack() }
       ]);
     } catch (error) {
       console.error('Erro ao salvar alarme:', error);
-      Alert.alert('Erro', 'Erro ao atualizar alarme');
+      Alert.alert('Erro', 'Erro ao atualizar alarme: ' + error.message);
     }
   };
 
@@ -184,8 +265,9 @@ const EditAlarmeScreen = ({ navigation, route }) => {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: isDark ? '#121212' : '#f5f5f5' }]}>
         <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color="#FF9800" />
           <Text style={[styles.loadingText, { color: isDark ? '#fff' : '#333' }]}>
-            Carregando...
+            Carregando alarme...
           </Text>
         </View>
       </SafeAreaView>

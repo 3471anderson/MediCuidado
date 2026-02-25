@@ -1,10 +1,10 @@
-# Default ignored files
+# Arquivos ignorados por padrão
 /shelf/
 /workspace.xml
-# Editor-based HTTP Client requests
+# Solicitações HTTP baseadas no editor
 /httpRequests/
-# Environment-dependent path to Maven home directory
+# Caminho do diretório do Maven dependente do ambiente
 /mavenHomeManager.xml
-# Datasource local storage ignored files
+# Arquivos de armazenamento local de fonte de dados ignorados
 /dataSources/
 /dataSources.local.xml

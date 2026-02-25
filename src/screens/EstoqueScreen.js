@@ -5,59 +5,100 @@ import {
   StyleSheet,
   TouchableOpacity,
   FlatList,
-  SafeAreaView,
   Modal,
   TextInput,
   Alert,
+  ActivityIndicator,
+  ScrollView,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { useThemePreference } from '../contexts/ThemeContext';
-import { StorageService } from '../services/StorageService';
+import databaseService from '../database/DatabaseService';
 
 const EstoqueScreen = ({ navigation }) => {
-  const { isDark } = useThemePreference();
-  const [estoque, setEstoque] = useState([
-    {
-      id: 1,
-      medicamento: 'Losartana 50mg',
-      quantidade: 30,
-      minimo: 10,
-      vencimento: '2025-12-15',
-      status: 'normal',
-    },
-    {
-      id: 2,
-      medicamento: 'Metformina 850mg',
-      quantidade: 5,
-      minimo: 15,
-      vencimento: '2025-11-20',
-      status: 'baixo',
-    },
-    {
-      id: 3,
-      medicamento: 'Sinvastatina 20mg',
-      quantidade: 20,
-      minimo: 10,
-      vencimento: '2025-10-05',
-      status: 'vencendo',
-    },
-  ]);
+  const themeContext = useThemePreference();
+  const isDark = themeContext?.isDark ?? false;
+  const [estoque, setEstoque] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filtroStatus, setFiltroStatus] = useState('Todos'); // Todos, Baixo, Normal
+  const [ordenacao, setOrdenacao] = useState('alfabetica'); // alfabetica, estoque, vencimento
   const [modalVisible, setModalVisible] = useState(false);
+  const [modalSaidaVisible, setModalSaidaVisible] = useState(false);
   const [selectedMedicamento, setSelectedMedicamento] = useState(null);
   const [quantidadeEntrada, setQuantidadeEntrada] = useState('');
+  const [quantidadeSaida, setQuantidadeSaida] = useState('');
+  const [motivoSaida, setMotivoSaida] = useState('');
 
-  // Carregar dados do storage ao iniciar
+  // Carregar dados do banco ao iniciar
   useEffect(() => {
     carregarEstoque();
   }, []);
 
+  // Recarregar quando a tela ganhar foco
+  useFocusEffect(
+    React.useCallback(() => {
+      carregarEstoque();
+    }, [])
+  );
+
   const carregarEstoque = async () => {
     try {
-      const estoqueArmazenado = await StorageService.getEstoque();
-      if (estoqueArmazenado && estoqueArmazenado.length > 0) {
-        setEstoque(estoqueArmazenado);
-      }
+      setIsLoading(true);
+      const estoqueData = await databaseService.getAllEstoque();
+
+      // Formata os dados para exibição
+      const estoqueFormatado = await Promise.all(estoqueData.map(async (item) => {
+        const medicamento = await databaseService.getMedicamentoById(item.medicamento_id);
+
+        // Calcula dias até vencimento
+        let diasVencimento = null;
+        let statusVencimento = 'normal';
+        if (item.vencimento) {
+          const hoje = new Date();
+          const dataVenc = new Date(item.vencimento);
+          const diffTime = dataVenc - hoje;
+          diasVencimento = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+          if (diasVencimento <= 0) {
+            statusVencimento = 'vencido';
+          } else if (diasVencimento <= 30) {
+            statusVencimento = 'vencendo';
+          }
+        }
+
+        // Determina status do estoque
+        let statusEstoque = 'normal';
+        if (item.quantidade === 0) {
+          statusEstoque = 'zerado';
+        } else if (item.quantidade <= item.minimo) {
+          statusEstoque = 'baixo';
+        }
+
+        return {
+          id: item.id,
+          medicamento: medicamento ? `${medicamento.nome} ${medicamento.dosagem}` : 'Medicamento não encontrado',
+          medicamento_id: item.medicamento_id,
+          quantidade: item.quantidade,
+          minimo: item.minimo,
+          maximo: item.maximo,
+          vencimento: item.vencimento,
+          diasVencimento: diasVencimento,
+          statusVencimento: statusVencimento,
+          status: statusEstoque,
+          lote: item.lote
+        };
+      }));
+
+      setEstoque(estoqueFormatado);
+
+      // Verifica e cria alertas automáticos
+      await databaseService.verificarECriarAlertas();
     } catch (error) {
       console.error('Erro ao carregar estoque:', error);
+    } finally {
+      setIsLoading(false);
     }
   };
   const handleBack = () => {
@@ -82,8 +123,55 @@ const EstoqueScreen = ({ navigation }) => {
   };
 
 
+  // Filtra e ordena estoque
+  const estoqueProcessado = React.useMemo(() => {
+    let resultado = [...estoque];
+
+    // Filtro por busca
+    if (searchQuery) {
+      resultado = resultado.filter(item =>
+        item.medicamento.toLowerCase().includes(searchQuery.toLowerCase())
+      );
+    }
+
+    // Filtro por status
+    if (filtroStatus !== 'Todos') {
+      if (filtroStatus === 'Baixo') {
+        resultado = resultado.filter(item => item.status === 'baixo' || item.status === 'zerado');
+      } else if (filtroStatus === 'Normal') {
+        resultado = resultado.filter(item => item.status === 'normal');
+      }
+    }
+
+    // Ordenação
+    if (ordenacao === 'alfabetica') {
+      resultado.sort((a, b) => a.medicamento.localeCompare(b.medicamento, 'pt-BR'));
+    } else if (ordenacao === 'estoque') {
+      resultado.sort((a, b) => a.quantidade - b.quantidade);
+    } else if (ordenacao === 'vencimento') {
+      resultado.sort((a, b) => {
+        if (!a.diasVencimento) return 1;
+        if (!b.diasVencimento) return -1;
+        return a.diasVencimento - b.diasVencimento;
+      });
+    }
+
+    return resultado;
+  }, [estoque, searchQuery, filtroStatus, ordenacao]);
+
+  // Estatísticas
+  const stats = React.useMemo(() => {
+    const baixo = estoque.filter(item => item.status === 'baixo').length;
+    const zerado = estoque.filter(item => item.status === 'zerado').length;
+    const vencendo = estoque.filter(item => item.statusVencimento === 'vencendo').length;
+    const total = estoque.length;
+
+    return { baixo, zerado, vencendo, total };
+  }, [estoque]);
+
   const getStatusColor = (status) => {
     switch (status) {
+      case 'zerado': return '#D32F2F';
       case 'baixo': return '#F44336';
       case 'vencendo': return '#FF9800';
       default: return '#4CAF50';
@@ -92,18 +180,11 @@ const EstoqueScreen = ({ navigation }) => {
 
   const getStatusText = (status) => {
     switch (status) {
+      case 'zerado': return 'ZERADO';
       case 'baixo': return 'Estoque Baixo';
       case 'vencendo': return 'Vencendo';
       default: return 'Normal';
     }
-  };
-
-  const atualizarStatusEstoque = (medicamento) => {
-    const { quantidade, minimo } = medicamento;
-    if (quantidade <= minimo) {
-      return 'baixo';
-    }
-    return 'normal';
   };
 
   const handleAdicionarEntrada = async () => {
@@ -117,48 +198,174 @@ const EstoqueScreen = ({ navigation }) => {
     }
 
     try {
-      const novaQuantidade = selectedMedicamento.quantidade + parseInt(quantidadeEntrada);
-      const novoStatus = atualizarStatusEstoque({
-        ...selectedMedicamento,
-        quantidade: novaQuantidade,
+      const quantidade = parseInt(quantidadeEntrada);
+
+      // Adiciona quantidade no estoque
+      await databaseService.adicionarQuantidade(selectedMedicamento.medicamento_id, quantidade);
+
+      // Registra movimentação
+      await databaseService.addMovimentacao({
+        medicamento_id: selectedMedicamento.medicamento_id,
+        tipo: 'entrada',
+        quantidade: quantidade,
+        data: new Date().toISOString().split('T')[0],
+        usuario: 'Usuário',
+        motivo: 'Entrada manual'
       });
 
-      const estoqueAtualizado = estoque.map(item =>
-        item.id === selectedMedicamento.id
-          ? { ...item, quantidade: novaQuantidade, status: novoStatus }
-          : item
-      );
-
-      // Persistir no storage
-      await StorageService.updateEstoque(estoqueAtualizado);
-
-      setEstoque(estoqueAtualizado);
       Alert.alert('Sucesso', `${quantidadeEntrada} unidades adicionadas a ${selectedMedicamento.medicamento}`);
       setModalVisible(false);
       setSelectedMedicamento(null);
       setQuantidadeEntrada('');
+
+      // Recarrega o estoque
+      await carregarEstoque();
     } catch (error) {
       console.error('Erro ao adicionar entrada:', error);
       Alert.alert('Erro', 'Não foi possível adicionar a entrada. Tente novamente.');
     }
   };
 
-  const renderItem = ({ item }) => (
-    <View style={styles.itemCard}>
-      <View style={styles.itemInfo}>
-        <Text style={styles.medicamentoNome}>{item.medicamento}</Text>
-        <Text style={styles.quantidade}>📦 {item.quantidade} unidades</Text>
-        <Text style={styles.vencimento}>📅 Vence em: {item.vencimento}</Text>
-        <Text style={styles.minimo}>⚠️ Mínimo: {item.minimo} unidades</Text>
-      </View>
+  const handleAdicionarSaida = async () => {
+    if (!selectedMedicamento) {
+      Alert.alert('Erro', 'Selecione um medicamento');
+      return;
+    }
+    if (!quantidadeSaida || isNaN(quantidadeSaida) || parseInt(quantidadeSaida) <= 0) {
+      Alert.alert('Erro', 'Digite uma quantidade válida');
+      return;
+    }
 
-      <View style={styles.statusContainer}>
-        <View style={[styles.statusBadge, { backgroundColor: getStatusColor(item.status) }]}>
-          <Text style={styles.statusText}>{getStatusText(item.status)}</Text>
+    const quantidade = parseInt(quantidadeSaida);
+
+    if (quantidade > selectedMedicamento.quantidade) {
+      Alert.alert('Erro', `Quantidade insuficiente em estoque. Disponível: ${selectedMedicamento.quantidade}`);
+      return;
+    }
+
+    try {
+      // Remove quantidade do estoque
+      await databaseService.removerQuantidade(selectedMedicamento.medicamento_id, quantidade);
+
+      // Registra movimentação
+      await databaseService.addMovimentacao({
+        medicamento_id: selectedMedicamento.medicamento_id,
+        tipo: 'saida',
+        quantidade: quantidade,
+        data: new Date().toISOString().split('T')[0],
+        usuario: 'Usuário',
+        motivo: motivoSaida || 'Saída manual'
+      });
+
+      Alert.alert('Sucesso', `${quantidadeSaida} unidades removidas de ${selectedMedicamento.medicamento}`);
+      setModalSaidaVisible(false);
+      setSelectedMedicamento(null);
+      setQuantidadeSaida('');
+      setMotivoSaida('');
+
+      // Recarrega o estoque
+      await carregarEstoque();
+    } catch (error) {
+      console.error('Erro ao adicionar saída:', error);
+      Alert.alert('Erro', 'Não foi possível registrar a saída. Tente novamente.');
+    }
+  };
+
+  const renderItem = ({ item }) => {
+    const isZerado = item.status === 'zerado';
+    const isBaixo = item.status === 'baixo';
+    const isVencendo = item.statusVencimento === 'vencendo';
+    const isVencido = item.statusVencimento === 'vencido';
+
+    return (
+      <View style={[
+        styles.itemCard,
+        { backgroundColor: isDark ? '#1e1e1e' : '#fff' },
+        isZerado && styles.itemCardZerado,
+        isVencido && styles.itemCardVencido
+      ]}>
+        <View style={styles.itemInfo}>
+          <Text style={[
+            styles.medicamentoNome,
+            { color: isDark ? '#ddd' : '#333' },
+            isZerado && styles.textoZerado
+          ]}>
+            {item.medicamento}
+          </Text>
+
+          <Text style={[
+            styles.quantidade,
+            { color: isDark ? '#bbb' : '#555' },
+            isZerado && styles.textoZerado
+          ]}>
+            📦 {item.quantidade} unidades
+            {isZerado && ' ⚠️ ZERADO'}
+          </Text>
+
+          {item.vencimento && (
+            <Text style={[
+              styles.vencimento,
+              { color: isDark ? '#bbb' : '#555' },
+              isVencendo && styles.textoVencendo,
+              isVencido && styles.textoVencido
+            ]}>
+              📅 {isVencido ? 'VENCIDO' :
+                   item.diasVencimento !== null ?
+                   `Vence em ${item.diasVencimento} dias` :
+                   `Vence em: ${item.vencimento}`}
+            </Text>
+          )}
+
+          <Text style={[styles.minimo, { color: isDark ? '#888' : '#777' }]}>
+            ⚠️ Mínimo: {item.minimo} unidades
+          </Text>
+        </View>
+
+        <View style={styles.statusContainer}>
+          {isZerado && (
+            <View style={[styles.statusBadge, { backgroundColor: '#D32F2F', marginBottom: 5 }]}>
+              <Text style={styles.statusText}>ZERADO</Text>
+            </View>
+          )}
+          {isBaixo && !isZerado && (
+            <View style={[styles.statusBadge, { backgroundColor: '#F44336', marginBottom: 5 }]}>
+              <Text style={styles.statusText}>Baixo</Text>
+            </View>
+          )}
+          {isVencendo && (
+            <View style={[styles.statusBadge, { backgroundColor: '#FF9800' }]}>
+              <Text style={styles.statusText}>Vencendo</Text>
+            </View>
+          )}
+          {isVencido && (
+            <View style={[styles.statusBadge, { backgroundColor: '#D32F2F' }]}>
+              <Text style={styles.statusText}>Vencido</Text>
+            </View>
+          )}
         </View>
       </View>
-    </View>
-  );
+    );
+  };
+
+  if (isLoading) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: isDark ? '#121212' : '#f5f5f5' }]}>
+        <View style={styles.header}>
+          <TouchableOpacity style={styles.backButton} onPress={handleBack}>
+            <Text style={styles.backButtonText}>← Voltar</Text>
+          </TouchableOpacity>
+          <Text style={styles.title}>Controle de Estoque</Text>
+          <View style={styles.addButton} />
+        </View>
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color="#9C27B0" />
+          <Text style={[styles.loadingText, { color: isDark ? '#fff' : '#333' }]}>
+            Carregando estoque...
+          </Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: isDark ? '#121212' : '#f5f5f5' }]}>
@@ -170,31 +377,131 @@ const EstoqueScreen = ({ navigation }) => {
           <Text style={styles.backButtonText}>← Voltar</Text>
         </TouchableOpacity>
         <Text style={styles.title}>Controle de Estoque</Text>
-        <TouchableOpacity
-          style={styles.addButton}
-          onPress={() => setModalVisible(true)}
-        >
-          <Text style={styles.addButtonText}>+ Entrada</Text>
-        </TouchableOpacity>
+        <View style={styles.headerButtons}>
+          <TouchableOpacity
+            style={styles.addButton}
+            onPress={() => setModalSaidaVisible(true)}
+          >
+            <Text style={styles.addButtonText}>📤 Saída</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.addButton, { marginLeft: 5 }]}
+            onPress={() => setModalVisible(true)}
+          >
+            <Text style={styles.addButtonText}>📥 Entrada</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
+      {/* Estatísticas */}
       <View style={styles.alertsContainer}>
         <View style={[styles.alertCard, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
-          <Text style={styles.alertNumber}>{estoque.filter(item => item.status === 'baixo').length}</Text>
-          <Text style={[styles.alertLabel, { color: isDark ? '#bbb' : '#666' }]}>Estoque Baixo</Text>
+          <Text style={[styles.alertNumber, { color: '#D32F2F' }]}>{stats.zerado}</Text>
+          <Text style={[styles.alertLabel, { color: isDark ? '#bbb' : '#666' }]}>Zerado</Text>
         </View>
         <View style={[styles.alertCard, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
-          <Text style={styles.alertNumber}>{estoque.filter(item => item.status === 'vencendo').length}</Text>
+          <Text style={[styles.alertNumber, { color: '#F44336' }]}>{stats.baixo}</Text>
+          <Text style={[styles.alertLabel, { color: isDark ? '#bbb' : '#666' }]}>Baixo</Text>
+        </View>
+        <View style={[styles.alertCard, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
+          <Text style={[styles.alertNumber, { color: '#FF9800' }]}>{stats.vencendo}</Text>
           <Text style={[styles.alertLabel, { color: isDark ? '#bbb' : '#666' }]}>Vencendo</Text>
         </View>
+        <View style={[styles.alertCard, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
+          <Text style={[styles.alertNumber, { color: '#4CAF50' }]}>{stats.total}</Text>
+          <Text style={[styles.alertLabel, { color: isDark ? '#bbb' : '#666' }]}>Total</Text>
+        </View>
+      </View>
+
+      {/* Busca */}
+      <View style={[styles.searchContainer, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
+        <TextInput
+          style={[styles.searchInput, { color: isDark ? '#fff' : '#333' }]}
+          placeholder="🔍 Buscar medicamento..."
+          placeholderTextColor={isDark ? '#888' : '#999'}
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+        />
+      </View>
+
+      {/* Filtros */}
+      <View style={[styles.filtroContainer, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.filtroScroll}
+        >
+          {['Todos', 'Baixo', 'Normal'].map(status => (
+            <TouchableOpacity
+              key={status}
+              style={[
+                styles.filtroButton,
+                { backgroundColor: filtroStatus === status ? '#9C27B0' : (isDark ? '#2a2a2a' : '#f0f0f0') }
+              ]}
+              onPress={() => setFiltroStatus(status)}
+            >
+              <Text style={[
+                styles.filtroButtonText,
+                { color: filtroStatus === status ? '#fff' : (isDark ? '#ddd' : '#333') }
+              ]}>
+                {status}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      </View>
+
+      {/* Ordenação */}
+      <View style={[styles.ordenacaoContainer, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
+        <Text style={[styles.ordenacaoLabel, { color: isDark ? '#bbb' : '#666' }]}>Ordenar por:</Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.ordenacaoScroll}
+        >
+          {[
+            { key: 'alfabetica', label: 'A-Z' },
+            { key: 'estoque', label: 'Estoque' },
+            { key: 'vencimento', label: 'Vencimento' }
+          ].map(ord => (
+            <TouchableOpacity
+              key={ord.key}
+              style={[
+                styles.ordenacaoButton,
+                { backgroundColor: ordenacao === ord.key ? '#9C27B0' : (isDark ? '#2a2a2a' : '#f0f0f0') }
+              ]}
+              onPress={() => setOrdenacao(ord.key)}
+            >
+              <Text style={[
+                styles.ordenacaoButtonText,
+                { color: ordenacao === ord.key ? '#fff' : (isDark ? '#ddd' : '#333') }
+              ]}>
+                {ord.label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
       </View>
 
       <FlatList
-        data={estoque}
+        data={estoqueProcessado}
         keyExtractor={item => item.id.toString()}
         renderItem={renderItem}
         contentContainerStyle={styles.list}
         showsVerticalScrollIndicator={false}
+        ListEmptyComponent={
+          <View style={styles.emptyContainer}>
+            <Text style={styles.emptyIcon}>📦</Text>
+            <Text style={[styles.emptyText, { color: isDark ? '#888' : '#666' }]}>
+              {searchQuery ? 'Nenhum medicamento encontrado' : 'Nenhum medicamento em estoque'}
+            </Text>
+            {!searchQuery && (
+              <Text style={[styles.emptySubtext, { color: isDark ? '#666' : '#999' }]}>
+                Adicione medicamentos para começar
+              </Text>
+            )}
+          </View>
+        }
       />
 
       <Modal
@@ -260,6 +567,81 @@ const EstoqueScreen = ({ navigation }) => {
           </View>
         </View>
       </Modal>
+
+      {/* Modal de Saída */}
+      <Modal
+        animationType="slide"
+        transparent={true}
+        visible={modalSaidaVisible}
+        onRequestClose={() => setModalSaidaVisible(false)}
+      >
+        <View style={styles.modalContainer}>
+          <View style={[styles.modalContent, { backgroundColor: isDark ? '#1e1e1e' : '#fff' }]}>
+            <Text style={[styles.modalTitle, { color: isDark ? '#fff' : '#333' }]}>Registrar Saída</Text>
+
+            <Text style={[styles.label, { color: isDark ? '#bbb' : '#333' }]}>Selecione o medicamento:</Text>
+            <ScrollView style={styles.medicamentoList}>
+              {estoque.map(item => (
+                <TouchableOpacity
+                  key={item.id}
+                  style={[
+                    styles.medicamentoOption,
+                    selectedMedicamento?.id === item.id && styles.medicamentoOptionSelected,
+                    { backgroundColor: isDark ? '#2a2a2a' : '#f5f5f5' }
+                  ]}
+                  onPress={() => setSelectedMedicamento(item)}
+                >
+                  <Text style={[styles.medicamentoOptionText, { color: isDark ? '#fff' : '#333' }]}>
+                    {item.medicamento}
+                  </Text>
+                  <Text style={[styles.medicamentoOptionSubtext, { color: isDark ? '#aaa' : '#666' }]}>
+                    Disponível: {item.quantidade} un.
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+
+            <Text style={[styles.label, { color: isDark ? '#bbb' : '#333' }]}>Quantidade a remover:</Text>
+            <TextInput
+              style={[styles.input, { color: isDark ? '#fff' : '#333', borderColor: isDark ? '#444' : '#ddd', backgroundColor: isDark ? '#2a2a2a' : '#fff' }]}
+              placeholder="Digite a quantidade"
+              placeholderTextColor={isDark ? '#666' : '#999'}
+              keyboardType="numeric"
+              value={quantidadeSaida}
+              onChangeText={setQuantidadeSaida}
+            />
+
+            <Text style={[styles.label, { color: isDark ? '#bbb' : '#333' }]}>Motivo (opcional):</Text>
+            <TextInput
+              style={[styles.input, { color: isDark ? '#fff' : '#333', borderColor: isDark ? '#444' : '#ddd', backgroundColor: isDark ? '#2a2a2a' : '#fff' }]}
+              placeholder="Ex: Consumo, Descarte, etc."
+              placeholderTextColor={isDark ? '#666' : '#999'}
+              value={motivoSaida}
+              onChangeText={setMotivoSaida}
+            />
+
+            <View style={styles.modalButtons}>
+              <TouchableOpacity
+                style={[styles.button, styles.cancelButton]}
+                onPress={() => {
+                  setModalSaidaVisible(false);
+                  setSelectedMedicamento(null);
+                  setQuantidadeSaida('');
+                  setMotivoSaida('');
+                }}
+              >
+                <Text style={styles.buttonText}>Cancelar</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.button, styles.confirmButton]}
+                onPress={handleAdicionarSaida}
+              >
+                <Text style={styles.buttonText}>Confirmar</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -268,6 +650,16 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#f5f5f5',
+  },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  loadingText: {
+    marginTop: 10,
+    fontSize: 16,
+    color: '#666',
   },
   header: {
     backgroundColor: '#9C27B0',
@@ -291,6 +683,9 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     color: '#fff',
   },
+  headerButtons: {
+    flexDirection: 'row',
+  },
   addButton: {
     backgroundColor: 'rgba(255,255,255,0.2)',
     padding: 8,
@@ -298,17 +693,17 @@ const styles = StyleSheet.create({
   },
   addButtonText: {
     color: '#fff',
-    fontSize: 14,
+    fontSize: 12,
   },
   alertsContainer: {
     flexDirection: 'row',
     padding: 15,
-    gap: 15,
+    gap: 10,
   },
   alertCard: {
     flex: 1,
     backgroundColor: '#fff',
-    padding: 20,
+    padding: 15,
     borderRadius: 10,
     alignItems: 'center',
     elevation: 2,
@@ -318,14 +713,95 @@ const styles = StyleSheet.create({
     shadowRadius: 2.22,
   },
   alertNumber: {
-    fontSize: 24,
+    fontSize: 20,
     fontWeight: 'bold',
-    color: '#F44336',
     marginBottom: 5,
   },
   alertLabel: {
-    fontSize: 14,
+    fontSize: 11,
     color: '#666',
+  },
+  searchContainer: {
+    backgroundColor: '#fff',
+    paddingHorizontal: 15,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#eee',
+  },
+  searchInput: {
+    backgroundColor: '#f5f5f5',
+    borderRadius: 8,
+    padding: 10,
+    fontSize: 14,
+  },
+  filtroContainer: {
+    backgroundColor: '#fff',
+    paddingHorizontal: 15,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#eee',
+  },
+  filtroScroll: {
+    gap: 10,
+  },
+  filtroButton: {
+    paddingHorizontal: 15,
+    paddingVertical: 8,
+    borderRadius: 20,
+    backgroundColor: '#f0f0f0',
+  },
+  filtroButtonText: {
+    fontSize: 14,
+    fontWeight: 'bold',
+  },
+  ordenacaoContainer: {
+    backgroundColor: '#fff',
+    paddingHorizontal: 15,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#eee',
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  ordenacaoLabel: {
+    fontSize: 14,
+    marginRight: 10,
+    fontWeight: '600',
+  },
+  ordenacaoScroll: {
+    gap: 8,
+  },
+  ordenacaoButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 15,
+    backgroundColor: '#f0f0f0',
+  },
+  ordenacaoButtonText: {
+    fontSize: 12,
+    fontWeight: 'bold',
+  },
+  emptyContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 60,
+  },
+  emptyIcon: {
+    fontSize: 64,
+    marginBottom: 15,
+  },
+  emptyText: {
+    fontSize: 18,
+    fontWeight: 'bold',
+    color: '#666',
+    marginBottom: 8,
+    textAlign: 'center',
+  },
+  emptySubtext: {
+    fontSize: 14,
+    color: '#999',
+    textAlign: 'center',
   },
   list: {
     padding: 15,
@@ -342,6 +818,14 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 1 },
     shadowOpacity: 0.22,
     shadowRadius: 2.22,
+  },
+  itemCardZerado: {
+    borderLeftWidth: 4,
+    borderLeftColor: '#D32F2F',
+  },
+  itemCardVencido: {
+    borderLeftWidth: 4,
+    borderLeftColor: '#D32F2F',
   },
   itemInfo: {
     flex: 1,
@@ -365,6 +849,18 @@ const styles = StyleSheet.create({
   minimo: {
     fontSize: 14,
     color: '#777',
+  },
+  textoZerado: {
+    color: '#D32F2F',
+    fontWeight: 'bold',
+  },
+  textoVencendo: {
+    color: '#FF9800',
+    fontWeight: 'bold',
+  },
+  textoVencido: {
+    color: '#D32F2F',
+    fontWeight: 'bold',
   },
   statusContainer: {
     alignItems: 'center',
@@ -432,7 +928,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     padding: 12,
     fontSize: 16,
-    marginBottom: 20,
+    marginBottom: 15,
   },
   modalButtons: {
     flexDirection: 'row',
